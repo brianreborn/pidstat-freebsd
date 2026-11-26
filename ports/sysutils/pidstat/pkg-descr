@@ -1,0 +1,4 @@
+pidstat reports per-process CPU, resident memory, page-fault, filesystem I/O,
+and context-switch rates on FreeBSD. It uses the base-system ps(1) and
+procstat(1) tools and provides a documented subset of the Linux pidstat
+interface. I/O rates are filesystem operations per second, not bytes.
