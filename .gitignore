@@ -1,0 +1,7 @@
+/distfiles/
+/diststage/
+/packages/
+/work*/
+**/work*/
+__pycache__/
+*.pyc

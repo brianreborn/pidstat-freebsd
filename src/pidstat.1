@@ -1,0 +1,95 @@
+.Dd November 26, 2026
+.Dt PIDSTAT 1
+.Os
+.Sh NAME
+.Nm pidstat
+.Nd report per-process resource statistics
+.Sh SYNOPSIS
+.Nm
+.Op Fl u
+.Op Fl r
+.Op Fl d
+.Op Fl w
+.Op Fl I
+.Op Fl p Ar pid-list
+.Op Ar interval Op Ar count
+.Nm
+.Fl V
+.Sh DESCRIPTION
+.Nm
+samples
+.Fx
+process resource counters and reports rates over each sampling
+interval.
+It obtains current process identity and resident memory from
+.Xr ps 1 ,
+and CPU time, page faults, block I/O, and context-switch counters from
+.Xr procstat 1 .
+The first sample establishes a baseline and is not printed.
+If
+.Ar count
+is omitted, reports continue until interrupted.
+.Pp
+By default,
+.Nm
+prints CPU time rates.
+The options are:
+.Bl -tag -width Ds
+.It Fl u , Fl Fl cpu
+Report user, system, and total CPU percentages.
+CPU percentages use one logical CPU as 100 percent and may exceed 100 percent
+for multithreaded processes.
+.It Fl r , Fl Fl memory
+Report current resident set size in KiB, the memory percentage from
+.Xr ps 1 ,
+and minor and major page faults per second.
+.It Fl d , Fl Fl io
+Report file-system input and output operations per second.
+.Fx Ns 's
+resource-usage counters count operations, not transferred blocks or
+Linux kilobytes per second.
+.It Fl w , Fl Fl context-switches
+Report voluntary and involuntary context switches per second.
+.It Fl I , Fl Fl per-cpu
+Divide CPU percentages by the number of online logical CPUs.
+.It Fl p Ar pid Ns Op , Ns Ar pid Ns | Ns Cm ALL
+Report only the listed process IDs.
+The default is all processes visible to the caller.
+.It Fl V , Fl Fl version
+Print the version and exit.
+.It Fl h , Fl Fl help
+Print usage information and exit.
+.El
+.Pp
+The interval must be greater than zero.
+The process start time is used with the PID to avoid reporting a rate across
+PID reuse.
+Processes that exit during sampling, or whose resource counters cannot be
+read, are omitted for that report.
+.Sh LIMITATIONS
+.Nm
+implements a small native subset of the Linux
+sysstat pidstat utility.
+It does not implement Linux task/thread, JSON, scheduler-policy, or cgroup
+reports.
+Resident memory and memory percentage are instantaneous values from
+.Xr ps 1 ;
+file-system I/O operation rates follow
+.Fx
+.Xr getrusage 2
+accounting and do not represent device bytes transferred.
+Visibility of other users' processes depends on the local process-inspection
+policy and privileges.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr procstat 1 ,
+.Xr ps 1 ,
+.Xr getrusage 2
+.Sh AUTHORS
+The
+.Nm
+implementation is maintained by
+.An Brian Fundakowski Feldman Aq Mt brianisbornagain@gmail.com .
+.Sh BUGS
+Please report portability or accounting issues to the port maintainer.

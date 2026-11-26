@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Report interval process statistics using FreeBSD ps(1) and procstat(1)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Iterable
+
+
+VERSION = "0.1.0"
+PS = "/bin/ps"
+PROCSTAT = "/usr/bin/procstat"
+
+RESOURCE_FIELDS = {
+    "user time": "utime",
+    "system time": "stime",
+    "page reclaims": "minflt",
+    "page faults": "majflt",
+    "block reads": "inblock",
+    "block writes": "oublock",
+    "voluntary context switches": "nvcsw",
+    "involuntary context switches": "nivcsw",
+}
+RESOURCE_RE = re.compile(
+    r"^\s*(\d+)\s+.*?\s{2,}(user time|system time|page reclaims|"
+    r"page faults|block reads|block writes|voluntary context switches|"
+    r"involuntary context switches)\s{2,}(\S+)\s*$"
+)
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    uid: str
+    state: str
+    rss_kib: int
+    mem_percent: float
+    started: str
+    command: str
+
+
+def run_text(argv: list[str]) -> str:
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    result = subprocess.run(
+        argv, check=True, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=env,
+    )
+    return result.stdout
+
+
+def parse_ps() -> dict[int, Process]:
+    output = run_text([
+        PS, "-axww", "-o",
+        "pid,ppid,uid,state,rss,%mem,lstart,comm",
+    ])
+    rows: dict[int, Process] = {}
+    for line in output.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 12:
+            continue
+        try:
+            pid, ppid = int(fields[0]), int(fields[1])
+            rss_kib = int(fields[4])
+            mem_percent = float(fields[5].rstrip("%"))
+        except ValueError:
+            continue
+        rows[pid] = Process(
+            pid=pid,
+            ppid=ppid,
+            uid=fields[2],
+            state=fields[3],
+            rss_kib=rss_kib,
+            mem_percent=mem_percent,
+            started=" ".join(fields[6:11]),
+            command=" ".join(fields[11:]),
+        )
+    return rows
+
+
+def parse_clock(value: str) -> float:
+    """Parse procstat's [[days-]HH:]MM:SS[.fraction] resource time."""
+    days = 0
+    if "-" in value:
+        day_text, value = value.split("-", 1)
+        days = int(day_text)
+    pieces = value.split(":")
+    if len(pieces) == 3:
+        hours, minutes, seconds = pieces
+    elif len(pieces) == 2:
+        hours, minutes, seconds = "0", pieces[0], pieces[1]
+    else:
+        raise ValueError(f"unrecognized procstat time: {value}")
+    return days * 86400 + int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def parse_procstat() -> dict[int, dict[str, float]]:
+    output = run_text([PROCSTAT, "-r", "-a"])
+    result: dict[int, dict[str, float]] = {}
+    for line in output.splitlines():
+        match = RESOURCE_RE.match(line)
+        if not match:
+            continue
+        pid_text, resource, value = match.groups()
+        field = RESOURCE_FIELDS[resource]
+        try:
+            parsed = parse_clock(value) if field in ("utime", "stime") else float(value)
+        except ValueError:
+            continue
+        result.setdefault(int(pid_text), {})[field] = parsed
+    return result
+
+
+def sample() -> tuple[float, dict[int, Process], dict[int, dict[str, float]]]:
+    processes = parse_ps()
+    resources = parse_procstat()
+    return time.monotonic(), processes, resources
+
+
+def parse_pid_filter(value: str | None) -> set[int] | None:
+    if value is None or value.upper() == "ALL":
+        return None
+    try:
+        pids = {int(item) for item in value.split(",")}
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("PIDs must be comma-separated integers or ALL") from exc
+    if not pids or any(pid <= 0 for pid in pids):
+        raise argparse.ArgumentTypeError("PIDs must be positive integers")
+    return pids
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(
+        prog="pidstat",
+        description="Report per-process CPU, memory, I/O, and context-switch rates on FreeBSD.",
+        epilog=(
+            "CPU time, faults, block I/O, and context switches come from procstat(1) "
+            "rusage counters. I/O is reported as filesystem operations/s; RSS is "
+            "the current ps(1) value."
+        ),
+    )
+    result.add_argument("-V", "--version", action="version", version=f"pidstat-freebsd {VERSION}")
+    result.add_argument("-p", "--process", metavar="PID[,PID|ALL]", help="select process IDs (default: all)")
+    result.add_argument("-u", "--cpu", action="store_true", help="show CPU time rates (default)")
+    result.add_argument("-r", "--memory", action="store_true", help="show RSS and page-fault rates")
+    result.add_argument("-d", "--io", action="store_true", help="show filesystem I/O operation rates")
+    result.add_argument("-w", "--context-switches", action="store_true", help="show context-switch rates")
+    result.add_argument("-I", "--per-cpu", action="store_true", help="divide CPU percentages by online CPU count")
+    result.add_argument("interval", nargs="?", type=float, default=1.0, help="sampling interval in seconds (default: 1)")
+    result.add_argument("count", nargs="?", type=int, help="number of reports (default: continue until interrupted)")
+    return result
+
+
+def header(args: argparse.Namespace) -> list[str]:
+    columns = ["Time", "UID", "PID"]
+    if args.cpu:
+        columns += ["%usr", "%system", "%CPU"]
+    if args.memory:
+        columns += ["RSS_KiB", "%MEM", "minflt/s", "majflt/s"]
+    if args.io:
+        columns += ["read_ops/s", "write_ops/s"]
+    if args.context_switches:
+        columns += ["cswch/s", "nvcswch/s"]
+    columns += ["Command"]
+    return columns
+
+
+def formatted_rows(
+    args: argparse.Namespace,
+    elapsed: float,
+    current_processes: dict[int, Process],
+    current: dict[int, dict[str, float]],
+    previous_processes: dict[int, Process],
+    previous: dict[int, dict[str, float]],
+    selected: set[int] | None,
+) -> Iterable[list[str]]:
+    cpu_divisor = (os.cpu_count() or 1) if args.per_cpu else 1
+    timestamp = dt.datetime.now().astimezone().strftime("%H:%M:%S")
+    for pid in sorted(current_processes):
+        if selected is not None and pid not in selected:
+            continue
+        before, now = previous.get(pid), current.get(pid)
+        old_process, process = previous_processes.get(pid), current_processes[pid]
+        if before is None or now is None or old_process is None:
+            continue
+        if process.started != old_process.started:
+            continue
+
+        required = set()
+        if args.cpu:
+            required.update(("utime", "stime"))
+        if args.memory:
+            required.update(("minflt", "majflt"))
+        if args.io:
+            required.update(("inblock", "oublock"))
+        if args.context_switches:
+            required.update(("nvcsw", "nivcsw"))
+        if not required.issubset(before) or not required.issubset(now):
+            continue
+        if any(now[key] < before[key] for key in required):
+            continue
+
+        def rate(name: str) -> float:
+            return max(0.0, now.get(name, 0.0) - before.get(name, 0.0)) / elapsed
+
+        values = [timestamp, process.uid, str(pid)]
+        if args.cpu:
+            user_pct = rate("utime") * 100 / cpu_divisor
+            system_pct = rate("stime") * 100 / cpu_divisor
+            values += [f"{user_pct:.2f}", f"{system_pct:.2f}", f"{user_pct + system_pct:.2f}"]
+        if args.memory:
+            values += [
+                str(process.rss_kib), f"{process.mem_percent:.2f}",
+                f"{rate('minflt'):.2f}", f"{rate('majflt'):.2f}",
+            ]
+        if args.io:
+            values += [f"{rate('inblock'):.2f}", f"{rate('oublock'):.2f}"]
+        if args.context_switches:
+            values += [f"{rate('nvcsw'):.2f}", f"{rate('nivcsw'):.2f}"]
+        values.append(process.command)
+        yield values
+
+
+def main() -> int:
+    if sys.platform != "freebsd" and not sys.platform.startswith("freebsd"):
+        print("pidstat: this port requires FreeBSD", file=sys.stderr)
+        return 1
+    if not os.path.isfile(PS) or not os.access(PS, os.X_OK):
+        print(f"pidstat: required command not available: {PS}", file=sys.stderr)
+        return 1
+    if not os.path.isfile(PROCSTAT) or not os.access(PROCSTAT, os.X_OK):
+        print(f"pidstat: required command not available: {PROCSTAT}", file=sys.stderr)
+        return 1
+
+    args = parser().parse_args()
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser().error("interval must be finite and greater than zero")
+    if args.count is not None and args.count <= 0:
+        parser().error("count must be greater than zero")
+    if args.per_cpu:
+        args.cpu = True
+    if not any((args.cpu, args.memory, args.io, args.context_switches)):
+        args.cpu = True
+    try:
+        selected = parse_pid_filter(args.process)
+    except argparse.ArgumentTypeError as exc:
+        parser().error(str(exc))
+
+    old_time, old_processes, old_resources = sample()
+    reports = 0
+    while args.count is None or reports < args.count:
+        target = old_time + args.interval
+        time.sleep(max(0.0, target - time.monotonic()))
+        current_time, current_processes, current_resources = sample()
+        elapsed = max(current_time - old_time, 1e-9)
+        if reports == 0:
+            print(" ".join(header(args)), flush=True)
+        for row in formatted_rows(
+            args, elapsed, current_processes, current_resources,
+            old_processes, old_resources, selected,
+        ):
+            print(" ".join(row), flush=True)
+        old_time, old_processes, old_resources = current_time, current_processes, current_resources
+        reports += 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(0)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"pidstat: {exc}", file=sys.stderr)
+        raise SystemExit(1)
